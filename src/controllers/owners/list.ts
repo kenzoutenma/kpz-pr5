@@ -1,0 +1,13 @@
+import { Request, Response, NextFunction } from 'express';
+
+import { ownerService } from 'services/owner.service';
+import { CustomError } from 'utils/response/custom-error/CustomError';
+
+export const list = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await ownerService.findAll();
+    res.customSuccess(200, 'List of owners.', data);
+  } catch (err) {
+    return next(err instanceof CustomError ? err : new CustomError(400, 'Raw', 'Error', null, err));
+  }
+};
