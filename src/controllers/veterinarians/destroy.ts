@@ -1,0 +1,14 @@
+import { Request, Response, NextFunction } from 'express';
+
+import { veterinarianService } from 'services/veterinarian.service';
+import { CustomError } from 'utils/response/custom-error/CustomError';
+
+export const destroy = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = Number(req.params.id);
+    const data = await veterinarianService.remove(id);
+    res.customSuccess(200, 'Veterinarian successfully deleted.', data);
+  } catch (err) {
+    return next(err instanceof CustomError ? err : new CustomError(400, 'Raw', 'Error', null, err));
+  }
+};
