@@ -1,4 +1,200 @@
-# SE backend boilerplate (Express · TypeORM · PostgreSQL · TypeScript)
+# КПЗ ЛР5 — Ветеринарна клініка (REST API на Express + TypeORM)
+
+> **Базовий код:** [University-of-Intelligent-Technologies/se-backend-boilerplate](https://github.com/University-of-Intelligent-Technologies/se-backend-boilerplate) (форк [mkosir/typeorm-express-typescript](https://github.com/mkosir/typeorm-express-typescript)). У цьому репозиторії додано сутності, міграції, сіди та CRUD API ветеринарної клініки (лабораторна робота 5).
+
+## Сутності та зв'язки
+
+| Сутність                  | Таблиця                 | Ключові поля                                                                                    | Зв'язки                                                              |
+| ------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `Owner` (власник)         | `owners`                | `id`, `fullName`, `phone` (унік.), `email` (унік.), `address`                                   | 1:N з `Pet`                                                          |
+| `Pet` (тварина)           | `pets`                  | `id`, `name`, `species`, `breed`, `birthDate`, `sex` (`M`/`F`), `chipNumber` (унік.), `ownerId` | N:1 з `Owner`; 1:N з `Appointment`                                   |
+| `Veterinarian` (лікар)    | `veterinarians`         | `id`, `fullName`, `specialization`, `phone`                                                     | M:N з `ClinicService` (`veterinarian_services`); 1:N з `Appointment` |
+| `ClinicService` (послуга) | `clinic_services`       | `id`, `name` (унік.), `category`, `basePrice`, `durationMinutes`                                | M:N з `Veterinarian`; 1:N з `Appointment`                            |
+| `Appointment` (прийом)    | `appointments`          | `id`, `scheduledAt`, `status`, `cancelReason`, `petId`, `veterinarianId`, `serviceId`           | N:1 з `Pet`, `Veterinarian`, `ClinicService`                         |
+| (зв'язувальна таблиця)    | `veterinarian_services` | `veterinarians_id`, `clinic_services_id` (складений PK)                                         | M:N між лікарями й послугами                                         |
+
+Усі таблиці мають `created_at` / `updated_at`. `status` прийому: `PENDING` (за замовчуванням), `CONFIRMED`, `COMPLETED`, `CANCELLED`.
+
+- **OneToMany / ManyToOne:** один власник має багато тварин (`Owner.pets` ↔ `Pet.owner`); одна тварина, один лікар і одна послуга мають багато прийомів (`appointments`). Прийом завжди посилається на тварину, лікаря й послугу (`nullable: false`).
+- **ManyToMany:** лікар виконує кілька послуг, а послугу виконує кілька лікарів. Власник зв'язку — `Veterinarian.services` (`@JoinTable`, таблиця `veterinarian_services`); у запитах створення/оновлення лікаря послуги задаються масивом `serviceIds`.
+- **ON DELETE:** видалення власника каскадно видаляє його тварин (`CASCADE`), а видалення тварини — її прийоми (`CASCADE`). Лікаря або послугу, на яких є прийоми, видалити не можна (`RESTRICT`): API повертає `409`. Рядки `veterinarian_services` для лікаря видаляються разом із ним (`CASCADE`).
+
+## Архітектура
+
+Запит проходить ланцюжок:
+
+```
+Router → Controller → Service → TypeORM entity → PostgreSQL
+```
+
+- `src/routes/v1/` — маршрути (`owners`, `pets`, `veterinarians`, `clinic-services`, `appointments`, а також `auth`, `users` з бойлерплейта).
+- `src/controllers/` — тонкі контролери: беруть дані із запиту, викликають сервіс, відповідають через `res.customSuccess`.
+- `src/services/` — уся бізнес-логіка й запити до БД (join-и, перевірка існування пов'язаних записів, мапінг помилок Postgres на `404` / `409`).
+- `src/dto/` — типи вхідних даних (`CreateXDto`, `UpdateXDto`).
+- `src/orm/entities/` — сутності TypeORM; `src/orm/migrations/` — міграції (`CreateVetClinic`); `src/orm/seeds/` — тестові дані (`SeedVetClinic`).
+
+## API
+
+Базовий URL: `http://localhost:4000/v1`. Параметр `:id` — ціле число.
+
+| Метод    | Шлях                   | Що повертає (join-дані)                                                     |
+| -------- | ---------------------- | --------------------------------------------------------------------------- |
+| `GET`    | `/owners`              | власники з `pets[]`                                                         |
+| `GET`    | `/owners/:id`          | власник з `pets[]`                                                          |
+| `POST`   | `/owners`              | створений власник                                                           |
+| `PATCH`  | `/owners/:id`          | оновлений власник                                                           |
+| `DELETE` | `/owners/:id`          | видалений власник (його тварини видаляються каскадно)                       |
+| `GET`    | `/pets`                | тварини з `owner`                                                           |
+| `GET`    | `/pets/:id`            | тварина з `owner` та `appointments[]` (у кожному `veterinarian`, `service`) |
+| `POST`   | `/pets`                | створена тварина                                                            |
+| `PATCH`  | `/pets/:id`            | оновлена тварина                                                            |
+| `DELETE` | `/pets/:id`            | видалена тварина (її прийоми видаляються каскадно)                          |
+| `GET`    | `/veterinarians`       | лікарі з `services[]`                                                       |
+| `GET`    | `/veterinarians/:id`   | лікар з `services[]`                                                        |
+| `POST`   | `/veterinarians`       | створений лікар (опційно `serviceIds`)                                      |
+| `PATCH`  | `/veterinarians/:id`   | оновлений лікар (опційно `serviceIds`)                                      |
+| `DELETE` | `/veterinarians/:id`   | видалений лікар; `409`, якщо є прийоми                                      |
+| `GET`    | `/clinic-services`     | послуги (без join)                                                          |
+| `GET`    | `/clinic-services/:id` | послуга з `veterinarians[]`                                                 |
+| `POST`   | `/clinic-services`     | створена послуга                                                            |
+| `PATCH`  | `/clinic-services/:id` | оновлена послуга                                                            |
+| `DELETE` | `/clinic-services/:id` | видалена послуга; `409`, якщо є прийоми                                     |
+| `GET`    | `/appointments`        | прийоми з `pet` (+ `pet.owner`), `veterinarian`, `service`; фільтри нижче   |
+| `GET`    | `/appointments/:id`    | прийом з `pet.owner`, `veterinarian`, `service`                             |
+| `POST`   | `/appointments`        | створений прийом із повними join-даними                                     |
+| `PATCH`  | `/appointments/:id`    | оновлений прийом із повними join-даними                                     |
+| `DELETE` | `/appointments/:id`    | видалений прийом                                                            |
+
+**Тіло запиту (основні поля).** `POST /appointments`: `scheduledAt` (ISO 8601), `petId`, `veterinarianId`, `serviceId` — обов'язкові; `status`, `cancelReason` — опційні. `PATCH` приймає будь-яку підмножину полів.
+
+**Фільтри `GET /v1/appointments`** (query-параметри, комбінуються):
+
+- `date=YYYY-MM-DD` — прийоми за конкретну дату;
+- `veterinarianId=<int>` — прийоми конкретного лікаря;
+- `status=PENDING|CONFIRMED|COMPLETED|CANCELLED`.
+
+Приклад: `GET /v1/appointments?date=2026-12-10&veterinarianId=1&status=CONFIRMED`. Результат відсортовано за `scheduledAt`.
+
+**Формат відповіді:** `{ "message": "...", "data": ... }`.
+
+**Коди відповідей:**
+
+| Код   | Коли                                                                                             |
+| ----- | ------------------------------------------------------------------------------------------------ |
+| `200` | успішне читання, оновлення, видалення                                                            |
+| `201` | успішне створення                                                                                |
+| `400` | некоректні дані запиту (помилка бази даних, напр. відсутнє обов'язкове поле)                     |
+| `404` | запис або пов'язаний запис (`petId`, `veterinarianId`, `serviceId`, `serviceIds`) не знайдено    |
+| `409` | порушення унікальності (`phone`, `email`, `chipNumber`, `name`) або видалення запису з прийомами |
+
+Приклад `GET /v1/appointments/1` (скорочено, значення з сіда ілюстративні):
+
+```json
+{
+  "message": "Appointment found.",
+  "data": {
+    "id": 1,
+    "scheduledAt": "2026-11-22T10:00:00.000Z",
+    "status": "COMPLETED",
+    "cancelReason": null,
+    "petId": 1,
+    "veterinarianId": 1,
+    "serviceId": 2,
+    "pet": {
+      "id": 1,
+      "name": "Барсик",
+      "species": "Кіт",
+      "breed": "Британська",
+      "sex": "M",
+      "ownerId": 1,
+      "owner": {
+        "id": 1,
+        "fullName": "Олена Коваленко",
+        "phone": "+380501112233",
+        "email": "olena.kovalenko@test.com"
+      }
+    },
+    "veterinarian": {
+      "id": 1,
+      "fullName": "Іван Петренко",
+      "specialization": "Терапевт"
+    },
+    "service": {
+      "id": 2,
+      "name": "Вакцинація",
+      "category": "Профілактика",
+      "basePrice": "650.00",
+      "durationMinutes": 20
+    }
+  }
+}
+```
+
+## Запуск
+
+```bash
+npm install
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db_postgres
+npm run migration:run   # таблиці (користувачі + ветклініка)
+npm run seed:run        # тестові дані (користувачі + ветклініка)
+npm run dev             # API на http://localhost:4000/v1
+```
+
+Скрипти `migration:run:dev` і `seed:run:dev` — еквівалентні. Детальніше про середовище — у розділі [«Інструкція з базового бойлерплейта»](#інструкція-з-базового-бойлерплейта).
+
+## Тестування в Postman
+
+1. Імпортуйте в Postman колекцію `postman/VetClinic.postman_collection.json` і середовище `postman/RESTful_API_Boilerplate.postman_environment.json`, оберіть це середовище.
+2. Запустіть API (розділ «Запуск»).
+3. Виконуйте папки колекції по черзі (або через Collection Runner): `1 Owners`, `2 Clinic services`, `3 Veterinarians`, `4 Pets`, `5 Appointments`, `6 Cleanup` (видалення створених записів).
+
+Те саме з командного рядка:
+
+```bash
+npx newman run postman/VetClinic.postman_collection.json -e postman/RESTful_API_Boilerplate.postman_environment.json
+```
+
+## Скріншоти
+
+Зроблені в [Bruno](https://www.usebruno.com/) з тією ж колекцією запитів, що й `postman/VetClinic.postman_collection.json`. Решта скріншотів (по одному на кожен запит колекції) — у [`docs/screenshots`](docs/screenshots).
+
+![21-get-seeded-appointment-1](docs/screenshots/21-get-seeded-appointment-1.png)
+`GET /v1/appointments/1` — прийом із вкладеними `pet` (разом з `pet.owner`), `veterinarian`, `service` (join, а не лише id).
+
+![19-list-appointments](docs/screenshots/19-list-appointments.png)
+`GET /v1/appointments` — список прийомів, кожен із join-даними.
+
+![20-list-appointments-by-veterinarian](docs/screenshots/20-list-appointments-by-veterinarian.png)
+`GET /v1/appointments?veterinarianId=…` — фільтр прийомів за лікарем.
+
+![18-create-appointment](docs/screenshots/18-create-appointment.png)
+`POST /v1/appointments` — `201`, створений прийом одразу з join-даними.
+
+![04-get-owner-by-id](docs/screenshots/04-get-owner-by-id.png)
+`GET /v1/owners/:id` — власник із масивом `pets` (1:N).
+
+![16-get-pet-by-id](docs/screenshots/16-get-pet-by-id.png)
+`GET /v1/pets/:id` — тварина з `owner` і `appointments` (N:1 + 1:N).
+
+![12-get-veterinarian-by-id](docs/screenshots/12-get-veterinarian-by-id.png)
+`GET /v1/veterinarians/:id` — лікар із масивом `services` (M:N).
+
+![02-create-owner](docs/screenshots/02-create-owner.png)
+`POST /v1/owners` — `201`, створення запису.
+
+![05-update-owner](docs/screenshots/05-update-owner.png)
+`PATCH /v1/owners/:id` — `200`, оновлення запису.
+
+![30-delete-appointment](docs/screenshots/30-delete-appointment.png)
+`DELETE /v1/appointments/:id` — `200`, видалення запису.
+
+---
+
+## Інструкція з базового бойлерплейта
+
+Нижче — без змін README базового бойлерплейта (українська інструкція та оригінальний англомовний README).
+
+### SE backend boilerplate (Express · TypeORM · PostgreSQL · TypeScript)
 
 REST API з JWT-авторизацією й ролями: бекенд для лабораторних курсу «Конструювання програмного забезпечення». Це форк [mkosir/typeorm-express-typescript](https://github.com/mkosir/typeorm-express-typescript) з виправленнями для навчання й Windows (див. [«Чим відрізняється від оригіналу»](#11-чим-відрізняється-від-оригіналу)). Фронтенд до нього: [se-frontend-boilerplate](https://github.com/University-of-Intelligent-Technologies/se-frontend-boilerplate).
 
