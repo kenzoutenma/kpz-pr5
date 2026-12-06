@@ -1,6 +1,6 @@
-# КПЗ ЛР5 — Ветеринарна клініка (REST API на Express + TypeORM)
+# КПЗ ЛР5–6 — Ветеринарна клініка (REST API на Express + TypeORM)
 
-> **Базовий код:** [University-of-Intelligent-Technologies/se-backend-boilerplate](https://github.com/University-of-Intelligent-Technologies/se-backend-boilerplate) (форк [mkosir/typeorm-express-typescript](https://github.com/mkosir/typeorm-express-typescript)). У цьому репозиторії додано сутності, міграції, сіди та CRUD API ветеринарної клініки (лабораторна робота 5).
+> **Базовий код:** [University-of-Intelligent-Technologies/se-backend-boilerplate](https://github.com/University-of-Intelligent-Technologies/se-backend-boilerplate) (форк [mkosir/typeorm-express-typescript](https://github.com/mkosir/typeorm-express-typescript)). У цьому репозиторії додано сутності, міграції, сіди та CRUD API ветеринарної клініки (лабораторна робота 5); сервісні класи, валідація та Response DTO (лабораторна робота 6).
 
 ## Сутності та зв'язки
 
@@ -19,19 +19,145 @@
 - **ManyToMany:** лікар виконує кілька послуг, а послугу виконує кілька лікарів. Власник зв'язку — `Veterinarian.services` (`@JoinTable`, таблиця `veterinarian_services`); у запитах створення/оновлення лікаря послуги задаються масивом `serviceIds`.
 - **ON DELETE:** видалення власника каскадно видаляє його тварин (`CASCADE`), а видалення тварини — її прийоми (`CASCADE`). Лікаря або послугу, на яких є прийоми, видалити не можна (`RESTRICT`): API повертає `409`. Рядки `veterinarian_services` для лікаря видаляються разом із ним (`CASCADE`).
 
-## Архітектура
-
-Запит проходить ланцюжок:
+## Архітектура (ЛР6: сервісний шар, валідація, DTO)
 
 ```
-Router → Controller → Service → TypeORM entity → PostgreSQL
+Router → validation middleware → Controller → Service → Repository (TypeORM) → PostgreSQL
+                                     ↓
+                     Entity → ResponseDTO → { "message", "data" }
 ```
 
-- `src/routes/v1/` — маршрути (`owners`, `pets`, `veterinarians`, `clinic-services`, `appointments`, а також `auth`, `users` з бойлерплейта).
-- `src/controllers/` — тонкі контролери: беруть дані із запиту, викликають сервіс, відповідають через `res.customSuccess`.
-- `src/services/` — уся бізнес-логіка й запити до БД (join-и, перевірка існування пов'язаних записів, мапінг помилок Postgres на `404` / `409`).
-- `src/dto/` — типи вхідних даних (`CreateXDto`, `UpdateXDto`).
-- `src/orm/entities/` — сутності TypeORM; `src/orm/migrations/` — міграції (`CreateVetClinic`); `src/orm/seeds/` — тестові дані (`SeedVetClinic`).
+| Шар                              | Де                                      | Роль                                                                                                                                                    |
+| -------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Middleware (валідація)**       | `src/middleware/validation/<entity>/`   | перевіряє `req.body` бібліотекою `validator` до контролера; некоректні дані → `400` з переліком помилок (`errorsValidation`), контролер не викликається |
+| **Controller (оркестрація)**     | `src/controllers/<entity>/`             | бере параметри із запиту, створює сервіс (`new OwnerService()`), викликає його метод і перетворює entity на ResponseDTO; з репозиторієм не працює       |
+| **Service (бізнес-логіка)**      | `src/services/<Entity>Service.ts`       | один клас на сутність з методами `findAll`, `findOne`, `create`, `update`, `delete`; join-и, перевірка існування пов'язаних записів, `404` / `409`      |
+| **Repository (доступ до даних)** | `getRepository(Entity)` з TypeORM       | запити до PostgreSQL; використовується лише всередині сервісів                                                                                          |
+| **DTO**                          | `src/dto/*.dto.ts`, `src/dto/response/` | вхідні типи (`CreateOwnerDto`, `UpdateOwnerDto`) і класи відповідей (`OwnerResponseDTO` …)                                                              |
+
+ResponseDTO повертає лише публічні поля: `createdAt` / `updatedAt` і сирі зовнішні ключі (`ownerId`, `petId`, `veterinarianId`, `serviceId`) приховані, замість них — вкладені об'єкти; `basePrice` повертається числом (Postgres `numeric` приходить рядком).
+
+Відмінності від прикладів у завданні:
+
+- TypeORM у проєкті версії 0.2, тому репозиторій береться через `getRepository(Entity)`, а не `AppDataSource.getRepository(...)` (з'явився в 0.3). Сервіс створюється в контролері на кожен запит, коли з'єднання з БД уже є.
+- Замість `throw new AppError(...)` у middleware викликається `next(new CustomError(400, ...))`: Express 4 не перехоплює винятки з `async`-функцій, і запит би «завис». `CustomError` — клас помилок бойлерплейта (аналог `AppError`), його обробляє `src/middleware/errorHandler.ts`.
+
+### Middleware-валідатор
+
+Спільна функція `makeValidator` перевіряє поля за правилами сутності: для `POST` обов'язкові поля мають бути присутні, для `PATCH` перевіряються лише передані.
+
+```ts
+// src/middleware/validation/common/makeValidator.ts
+export const makeValidator = (entity: string, rules: Record<string, Rule>, isCreate: boolean) => {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const body = req.body ?? {};
+    const errorsValidation: ErrorValidation[] = [];
+    for (const [field, rule] of Object.entries(rules)) {
+      const value = body[field];
+      if (value === undefined || value === null || value === '') {
+        if (isCreate && rule.required) errorsValidation.push({ [field]: `${field} is required` });
+        continue;
+      }
+      const error = rule.test(value);
+      if (error) errorsValidation.push({ [field]: error });
+    }
+    if (errorsValidation.length !== 0) {
+      return next(new CustomError(400, 'Validation', `${entity} validation error`, null, null, errorsValidation));
+    }
+    return next();
+  };
+};
+```
+
+```ts
+// src/middleware/validation/owners/rules.ts
+export const rules: Record<string, Rule> = {
+  fullName: { required: true, test: length(1, 100) },
+  phone: { required: true, test: (v) => (/^\+?[0-9\s()-]{7,20}$/.test(str(v)) ? null : 'invalid phone number') },
+  email: { test: (v) => (validator.isEmail(str(v)) ? null : 'must be a valid email') },
+  address: { test: length(0, 255) },
+};
+```
+
+```ts
+// src/routes/v1/owners.ts
+router.post('/', [validatorCreate], create);
+router.patch('/:id([0-9]+)', [validatorUpdate], edit);
+```
+
+### Сервіс-клас
+
+```ts
+// src/services/OwnerService.ts
+export class OwnerService {
+  private repository = getRepository(Owner);
+  private relations = ['pets'];
+
+  async findAll(): Promise<Owner[]> {
+    return this.repository.find({ relations: this.relations, order: { id: 'ASC' } });
+  }
+
+  async findOne(id: number): Promise<Owner> {
+    const owner = await this.repository.findOne(id, { relations: this.relations });
+    if (!owner) throw notFound('Owner', id);
+    return owner;
+  }
+
+  async create(data: CreateOwnerDto): Promise<Owner> {
+    try {
+      const saved = await this.repository.save(this.repository.create(data));
+      return this.findOne(saved.id);
+    } catch (err) {
+      throw dbError(err, 'Owner');
+    }
+  }
+
+  // update(), delete() — за тим самим принципом
+}
+```
+
+### ResponseDTO
+
+```ts
+// src/dto/response/AppointmentResponseDTO.ts
+export class AppointmentResponseDTO {
+  id: number;
+  scheduledAt: Date;
+  status: AppointmentStatus;
+  cancelReason: string;
+  pet?: PetResponseDTO;
+  veterinarian?: VeterinarianResponseDTO;
+  service?: ClinicServiceResponseDTO;
+
+  constructor(appointment: Appointment) {
+    this.id = appointment.id;
+    this.scheduledAt = appointment.scheduledAt;
+    this.status = appointment.status;
+    this.cancelReason = appointment.cancelReason;
+    this.pet = appointment.pet && new PetResponseDTO(appointment.pet);
+    this.veterinarian = appointment.veterinarian && new VeterinarianResponseDTO(appointment.veterinarian);
+    this.service = appointment.service && new ClinicServiceResponseDTO(appointment.service);
+  }
+}
+```
+
+Контролер:
+
+```ts
+// src/controllers/appointments/show.ts
+const data = await new AppointmentService().findOne(id);
+res.customSuccess(200, 'Appointment found.', new AppointmentResponseDTO(data));
+```
+
+### Скріншоти ЛР6
+
+<!-- TODO: зробити 2 скріншоти з Postman і покласти в docs/screenshots/ -->
+
+![lab6-01-validation-400](docs/screenshots/lab6-01-validation-400.png)
+`POST /v1/owners` з тілом `{"fullName":"","phone":"abc","email":"x"}` — `400 Bad Request` від middleware, `errorsValidation` перелічує поля.
+
+![lab6-02-response-dto](docs/screenshots/lab6-02-response-dto.png)
+`GET /v1/appointments/1` — `200`, відповідь у форматі `AppointmentResponseDTO`: вкладені `pet.owner`, `veterinarian`, `service`, без `createdAt` і `…Id`.
 
 ## API
 
@@ -83,7 +209,7 @@ Router → Controller → Service → TypeORM entity → PostgreSQL
 | ----- | ------------------------------------------------------------------------------------------------ |
 | `200` | успішне читання, оновлення, видалення                                                            |
 | `201` | успішне створення                                                                                |
-| `400` | некоректні дані запиту (помилка бази даних, напр. відсутнє обов'язкове поле)                     |
+| `400` | дані запиту не пройшли валідацію (`errorsValidation` перелічує поля)                             |
 | `404` | запис або пов'язаний запис (`petId`, `veterinarianId`, `serviceId`, `serviceIds`) не знайдено    |
 | `409` | порушення унікальності (`phone`, `email`, `chipNumber`, `name`) або видалення запису з прийомами |
 
@@ -97,16 +223,12 @@ Router → Controller → Service → TypeORM entity → PostgreSQL
     "scheduledAt": "2026-11-22T10:00:00.000Z",
     "status": "COMPLETED",
     "cancelReason": null,
-    "petId": 1,
-    "veterinarianId": 1,
-    "serviceId": 2,
     "pet": {
       "id": 1,
       "name": "Барсик",
       "species": "Кіт",
       "breed": "Британська",
       "sex": "M",
-      "ownerId": 1,
       "owner": {
         "id": 1,
         "fullName": "Олена Коваленко",
@@ -123,7 +245,7 @@ Router → Controller → Service → TypeORM entity → PostgreSQL
       "id": 2,
       "name": "Вакцинація",
       "category": "Профілактика",
-      "basePrice": "650.00",
+      "basePrice": 650,
       "durationMinutes": 20
     }
   }
